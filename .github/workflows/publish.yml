@@ -1,17 +1,26 @@
 name: publish
 
-# A new BHPanel build arrives as the prerelease "incoming-<version>" (uploaded
-# by the private BHPanel repo's release workflow). It is checked here, then
-# SIGNED and published to the beta channel - but only after the owner approves
-# the "sign" environment. Nothing reaches a server unsigned.
+# The OWNER starts this (Actions > publish > version) once the private BHPanel
+# repo's release workflow has kept the build there as the prerelease
+# "build-<version>". The check job pulls it with a READ-ONLY token (secret
+# BHPANEL_READ_TOKEN: Contents read-only on wpexpertinbd/bhpanel), checks it and
+# shows its checksums. The sign job - only after the owner approves the "sign"
+# environment, and only from main - signs exactly those bytes and publishes to
+# the beta channel. Nothing on the build side holds a token that can write here
+# (review 2026-12-02: a tag pushed with such a token ran ITS OWN signing script
+# with the release key). Nothing reaches a server unsigned.
 #
 # Releases this repository keeps:
 #   v<version>      the release files (tarballs + .sha256), per version
 #   channel-beta    manifest.json + manifest.json.sig, the beta channel
 #   channel-stable  the same for stable (promote.yml moves a version there)
 on:
-  release:
-    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The BHPanel build to publish (e.g. 0.2.224) - the bhpanel repo has it as build-<version>
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -22,62 +31,70 @@ concurrency:
 
 jobs:
   check:
-    if: startsWith(github.event.release.tag_name, 'incoming-')
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.c.outputs.version }}
+      sha_x86_64: ${{ steps.c.outputs.sha_x86_64 }}
+      sha_aarch64: ${{ steps.c.outputs.sha_aarch64 }}
+      security: ${{ steps.c.outputs.security }}
     steps:
       - id: c
         env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
+          GH_TOKEN: ${{ secrets.BHPANEL_READ_TOKEN }}
+          V: ${{ inputs.version }}
         run: |
-          v="${TAG#incoming-}"
-          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a version: $v"; exit 1; }
-          mkdir in && gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir in
+          [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a version: $V"; exit 1; }
+          [ -n "$GH_TOKEN" ] || { echo "the BHPANEL_READ_TOKEN secret is not set"; exit 1; }
+          mkdir in && gh release download "build-$V" --repo wpexpertinbd/bhpanel --dir in
           cd in
-          n=0
           for a in x86_64 aarch64; do
-            f="bhpanel-$v-linux-$a.tar.gz"
+            f="bhpanel-$V-linux-$a.tar.gz"
             [ -f "$f" ] && [ -f "$f.sha256" ] || { echo "missing $f or its .sha256"; exit 1; }
             sha256sum -c "$f.sha256"
-            n=$((n + 1))
+            echo "sha_$a=$(sha256sum "$f" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           done
+          sec=no
           for f in *; do
             case "$f" in
-              "bhpanel-$v-linux-x86_64.tar.gz"|"bhpanel-$v-linux-x86_64.tar.gz.sha256"|"bhpanel-$v-linux-aarch64.tar.gz"|"bhpanel-$v-linux-aarch64.tar.gz.sha256"|build.txt) ;;
-              security.txt) [ "$(cat security.txt)" = yes ] || { echo "security.txt must say yes"; exit 1; } ;;
+              "bhpanel-$V-linux-x86_64.tar.gz"|"bhpanel-$V-linux-x86_64.tar.gz.sha256"|"bhpanel-$V-linux-aarch64.tar.gz"|"bhpanel-$V-linux-aarch64.tar.gz.sha256"|build.txt) ;;
+              security.txt) [ "$(cat security.txt)" = yes ] || { echo "security.txt must say yes"; exit 1; }; sec=yes ;;
               *) echo "unexpected file: $f"; exit 1 ;;
             esac
           done
           {
-            echo "## BHPanel $v - waiting for approval"
+            echo "## BHPanel $V - waiting for approval"
             echo
-            echo "Built by: $(cat build.txt 2>/dev/null || echo unknown)"
+            echo '```'
+            sha256sum bhpanel-*.tar.gz
             echo
-            if [ -f security.txt ]; then
-              echo "**Security release:** panels older than $v will show this update as urgent."
+            head -c 300 build.txt 2>/dev/null | tr -cd '[:alnum:][:space:]@/:,._-'
+            echo
+            echo '```'
+            if [ "$sec" = yes ]; then
+              echo "**Security release:** panels older than $V will show this update as urgent."
             else
               echo "Not marked as a security release."
             fi
             echo
-            echo '```'
-            sha256sum bhpanel-*.tar.gz
-            echo '```'
-            echo "Compare these with the BHPanel release run before approving."
+            echo "Compare these checksums with the BHPanel release run (build-$V) before approving."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "security=$sec" >> "$GITHUB_OUTPUT"
 
   sign:
     needs: check
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    # The release key lives only here; GitHub waits for the owner's approval.
+    # The release key lives only here; GitHub waits for the owner's approval
+    # (the environment admits the main branch only).
     environment: sign
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
@@ -86,6 +103,10 @@ jobs:
       - name: Sign and publish to beta
         env:
           GH_TOKEN: ${{ github.token }}
+          BHPANEL_READ_TOKEN: ${{ secrets.BHPANEL_READ_TOKEN }}
           BHP_RELEASE_KEY: ${{ secrets.BHP_RELEASE_KEY }}
           V: ${{ needs.check.outputs.version }}
-        run: bash ci/publish.sh "$V"
+          SHA_X86: ${{ needs.check.outputs.sha_x86_64 }}
+          SHA_ARM: ${{ needs.check.outputs.sha_aarch64 }}
+          SEC: ${{ needs.check.outputs.security }}
+        run: bash ci/publish.sh "$V" "$SHA_X86" "$SHA_ARM" "$SEC"

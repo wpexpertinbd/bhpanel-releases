@@ -24,6 +24,10 @@ gh auth status >/dev/null 2>&1 || die "gh is not logged in (gh auth login)"
 [ -e "$OUT/public.txt" ] && die "a key already exists in $OUT - this never makes a second one"
 gh api "repos/$REPO/environments/$ENV" --jq '.protection_rules[].type' 2>/dev/null | grep -q required_reviewers \
   || die "the '$ENV' environment of $REPO has no approval rule - not putting a key there"
+# Only main: a tag or branch admitted here would run ITS OWN signing script with the key (review 2026-12-02).
+[ "$(gh api "repos/$REPO/environments/$ENV" --jq '.deployment_branch_policy.custom_branch_policies' 2>/dev/null)" = true ] \
+  && [ "$(gh api "repos/$REPO/environments/$ENV/deployment-branch-policies" --jq '[.branch_policies[] | .name + ":" + (.type // "branch")] | sort | join(",")' 2>/dev/null)" = "main:branch" ] \
+  || die "the '$ENV' environment of $REPO must allow the main branch ONLY (Deployment branches: Selected branches -> main, nothing else)"
 
 umask 077
 mkdir -p "$OUT"

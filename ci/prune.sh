@@ -8,7 +8,7 @@
 #     rule) - and the version after each. A stable release is promoted from
 #     its own release, often long after beta moved on.
 # Servers download from releases.bhpanel.net, which keeps its own copies.
-# "channel-*" and "incoming-*" are never touched.
+# "channel-*" releases are never touched.
 #
 # ⚠ How long a version ran is read from the FULL list, before anything is
 # deleted: once its successor is gone, the next one left looks like where it
